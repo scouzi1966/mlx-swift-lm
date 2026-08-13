@@ -33,7 +33,6 @@
 
 import Foundation
 import MLX
-import MLXFast
 import MLXLMCommon
 import MLXNN
 
@@ -44,6 +43,84 @@ private enum DeepseekV4PerformanceProfile {
     }
 }
 
+private final class DeepseekV4OuterProfile: @unchecked Sendable {
+    static let shared = DeepseekV4OuterProfile()
+    static let enabled =
+        ProcessInfo.processInfo.environment["VMLX_DSV4_OUTER_PROFILE"] == "1"
+
+    private let lock = NSLock()
+    private var decodeCount = 0
+    private var transformerBuildNs: UInt64 = 0
+    private var transformerEvalNs: UInt64 = 0
+    private var headBuildNs: UInt64 = 0
+    private var headEvalNs: UInt64 = 0
+
+    private init() {}
+
+    func measure(
+        inputs: MLXArray,
+        transformer: () -> MLXArray,
+        head: (MLXArray) -> MLXArray
+    ) -> MLXArray {
+        let transformerBuildStart = DispatchTime.now().uptimeNanoseconds
+        let hidden = transformer()
+        let transformerBuildEnd = DispatchTime.now().uptimeNanoseconds
+        MLX.eval(hidden)
+        Stream().synchronize()
+        let transformerEvalEnd = DispatchTime.now().uptimeNanoseconds
+
+        let logits = head(hidden)
+        let headBuildEnd = DispatchTime.now().uptimeNanoseconds
+        MLX.eval(logits)
+        Stream().synchronize()
+        let headEvalEnd = DispatchTime.now().uptimeNanoseconds
+
+        guard inputs.size == 1 else { return logits }
+        record(
+            transformerBuildNs: transformerBuildEnd - transformerBuildStart,
+            transformerEvalNs: transformerEvalEnd - transformerBuildEnd,
+            headBuildNs: headBuildEnd - transformerEvalEnd,
+            headEvalNs: headEvalEnd - headBuildEnd)
+        return logits
+    }
+
+    private func record(
+        transformerBuildNs: UInt64,
+        transformerEvalNs: UInt64,
+        headBuildNs: UInt64,
+        headEvalNs: UInt64
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        decodeCount += 1
+        self.transformerBuildNs += transformerBuildNs
+        self.transformerEvalNs += transformerEvalNs
+        self.headBuildNs += headBuildNs
+        self.headEvalNs += headEvalNs
+        guard decodeCount == 64 else { return }
+
+        let count = Double(decodeCount)
+        let milliseconds = { (nanoseconds: UInt64) in
+            Double(nanoseconds) / 1_000_000.0 / count
+        }
+        FileHandle.standardError.write(Data(String(format:
+            "[DSV4OuterProfile] tokens=%d transformer_build_ms=%.3f transformer_eval_ms=%.3f head_build_ms=%.3f head_eval_ms=%.3f total_ms=%.3f\n",
+            decodeCount,
+            milliseconds(self.transformerBuildNs),
+            milliseconds(self.transformerEvalNs),
+            milliseconds(self.headBuildNs),
+            milliseconds(self.headEvalNs),
+            milliseconds(
+                self.transformerBuildNs + self.transformerEvalNs
+                    + self.headBuildNs + self.headEvalNs)).utf8))
+        decodeCount = 0
+        self.transformerBuildNs = 0
+        self.transformerEvalNs = 0
+        self.headBuildNs = 0
+        self.headEvalNs = 0
+    }
+}
+
 private enum DeepseekV4RuntimeOptions {
     static func enabled(_ name: String, default defaultValue: Bool) -> Bool {
         guard let raw = ProcessInfo.processInfo.environment[name] else {
@@ -51,6 +128,19 @@ private enum DeepseekV4RuntimeOptions {
         }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return value != "0" && value != "false" && value != "off"
+    }
+
+    static var dsparkNativeHeadEnabled: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        let kernels = (environment["AFM_MLX_KERNELS"]
+            ?? environment["VMLX_DSV4_KERNELS"] ?? "native")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return kernels == "native"
+            && enabled("VMLX_DSV4_DSPARK_HEAD_GEMV", default: true)
+    }
+
+    static var dwarfStarCacheBatchingEnabled: Bool {
+        enabled("VMLX_DSV4_DWARFSTAR_CACHE_BATCH", default: true)
     }
 }
 
@@ -177,6 +267,12 @@ class DeepseekV4Attention: Module {
     private static let compileAttentionPreDecode = DeepseekV4RuntimeOptions.enabled(
         "VMLX_DSV4_COMPILE_ATTN_PRE", default: true)
 
+    private static let quantizedGroupedWoA = DeepseekV4RuntimeOptions.enabled(
+        "VMLX_DSV4_QUANTIZED_GROUPED_WOA", default: true)
+
+    private static let quantizedGroupedWoAActivationQAT = DeepseekV4RuntimeOptions.enabled(
+        "VMLX_DSV4_QUANTIZED_GROUPED_WOA_QAT", default: false)
+
     private lazy var compiledAttentionPreDecode: @Sendable ([MLXArray]) -> [MLXArray] = {
         let body: ([MLXArray]) -> [MLXArray] = { [unowned self] args in
             self.projectAttentionInputs(args[0], cos: args[1], sin: args[2])
@@ -188,6 +284,15 @@ class DeepseekV4Attention: Module {
         let body: ([MLXArray]) -> [MLXArray] = { [unowned self] args in
             [self.projectAttentionOutput(
                 args[0], cos: args[1], sin: args[2], groupedWeight: args[3])]
+        }
+        return compile(shapeless: false, body)
+    }()
+
+    private lazy var compiledQuantizedAttentionPostDecode: @Sendable ([MLXArray]) -> [MLXArray] = {
+        let body: ([MLXArray]) -> [MLXArray] = { [unowned self] args in
+            [self.projectAttentionOutputQuantized(
+                args[0], cos: args[1], sin: args[2],
+                weight: args[3], scales: args[4])]
         }
         return compile(shapeless: false, body)
     }()
@@ -328,6 +433,70 @@ class DeepseekV4Attention: Module {
         return woB(projectedA)
     }
 
+    /// Preserve wo_a in its checkpoint MXFP8 representation and use MLX's
+    /// batched quantized matmul across the eight output groups. This avoids
+    /// reading the approximately 67 MB BF16-expanded wo_a tensor in every
+    /// layer on every generated token.
+    private func projectAttentionOutputQuantized(
+        _ attention: MLXArray,
+        cos: MLXArray,
+        sin: MLXArray,
+        weight: MLXArray,
+        scales: MLXArray
+    ) -> MLXArray {
+        let batch = attention.dim(0)
+        let length = attention.dim(2)
+        let groupFeatures = (numHeads * headDim) / oGroups
+        let derotated = DeepseekV4Math.applyPartialRoPE(
+            attention,
+            cos: cos.expandedDimensions(axes: [0, 1]),
+            sin: sin.expandedDimensions(axes: [0, 1]),
+            ropeDim: ropeDim,
+            inverse: true)
+        var grouped = derotated.transposed(0, 2, 1, 3)
+            .reshaped(batch, length, oGroups, groupFeatures)
+        if Self.quantizedGroupedWoAActivationQAT {
+            grouped = DeepseekV4ActivationQuant.e4m3RoundTripIfNeeded(
+                grouped, mode: .mxfp8)
+        }
+
+        let packedWeight = weight.reshaped(oGroups, oLoraRank, weight.dim(-1))
+        let groupedScales = scales.reshaped(oGroups, oLoraRank, scales.dim(-1))
+        let projectedA = quantizedMM(
+            grouped.expandedDimensions(axis: -2),
+            packedWeight,
+            scales: groupedScales,
+            biases: nil,
+            transpose: true,
+            groupSize: 32,
+            bits: 8,
+            mode: .mxfp8
+        ).squeezed(axis: -2).reshaped(batch, length, oGroups * oLoraRank)
+        return woB(projectedA)
+    }
+
+    private func projectAttentionOutputSymmetricQ8(
+        _ attention: MLXArray,
+        cos: MLXArray,
+        sin: MLXArray,
+        quantized: DeepseekV4QuantizedLinear
+    ) -> MLXArray {
+        let batch = attention.dim(0)
+        let length = attention.dim(2)
+        let groupFeatures = (numHeads * headDim) / oGroups
+        let derotated = DeepseekV4Math.applyPartialRoPE(
+            attention,
+            cos: cos.expandedDimensions(axes: [0, 1]),
+            sin: sin.expandedDimensions(axes: [0, 1]),
+            ropeDim: ropeDim,
+            inverse: true)
+        let grouped = derotated.transposed(0, 2, 1, 3)
+            .reshaped(batch, length, oGroups, groupFeatures)
+        let projectedA = quantized.symmetricQ8Grouped(grouped, outputGroups: oGroups)
+            .reshaped(batch, length, oGroups * oLoraRank)
+        return woB(projectedA)
+    }
+
     private func projectAttentionInputs(
         _ x: MLXArray,
         cos: MLXArray,
@@ -363,6 +532,74 @@ class DeepseekV4Attention: Module {
     func callAsFunction(
         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
     ) -> MLXArray {
+        if let batchCache = cache as? BatchDeepseekV4Cache,
+            !DeepseekV4RuntimeOptions.dwarfStarCacheBatchingEnabled
+        {
+            precondition(batchCache.count == x.dim(0))
+            return concatenated((0..<batchCache.count).map { index in
+                let row = x[index ..< index + 1]
+                let rowCache = batchCache.cache(at: index)
+                let rowMask = createAttentionMask(
+                    h: row.reshaped(row.dim(0), row.dim(1), -1),
+                    cache: rowCache,
+                    returnArray: row.dim(1) > 1 && rowCache.offset > 0)
+                return callAsFunction(row, mask: rowMask, cache: rowCache)
+            }, axis: 0)
+        }
+        if let batchCache = cache as? BatchDeepseekV4Cache,
+            DeepseekV4RuntimeOptions.dwarfStarCacheBatchingEnabled
+        {
+            precondition(
+                batchCache.count == x.dim(0),
+                "DeepSeek V4 batch cache count must match the hidden-state batch")
+            precondition(
+                x.dim(1) == 1,
+                "DeepSeek V4 cache batching supports decode-only single-token rows")
+            // DwarfStar keeps one mutable cache timeline per request, but
+            // executes the model projections for all decode-ready sessions as
+            // one GPU batch. Mirror that split here: Q/KV projections and head
+            // normalization are cache-independent, so build them once for B
+            // rows. Only RoPE, compressor/indexer state, cache update, and
+            // attention remain request-specific below.
+            let projected = projectUnrotatedBatch(x)
+            let compressorProjected = compressor?.project(x)
+            let indexerCompressorProjected = indexer?.compressor.project(x)
+            var descriptors: [DeepseekV4DecodeDescriptor] = []
+            descriptors.reserveCapacity(batchCache.count)
+            for index in 0..<batchCache.count {
+                let row = x[index ..< index + 1]
+                let rowCache = batchCache.cache(at: index)
+                let offset = rowCache.offset
+                let (cosT, sinT) = rope.cosSin(offset: offset, length: row.dim(1))
+                let cosExpanded = cosT.expandedDimensions(axes: [0, 1])
+                let sinExpanded = sinT.expandedDimensions(axes: [0, 1])
+                let q = DeepseekV4Math.applyPartialRoPE(
+                    projected.q[index ..< index + 1],
+                    cos: cosExpanded, sin: sinExpanded, ropeDim: ropeDim)
+                var kv = DeepseekV4Math.applyPartialRoPE(
+                    projected.kv[index ..< index + 1],
+                    cos: cosExpanded, sin: sinExpanded, ropeDim: ropeDim)
+                let nopeDim = headDim - ropeDim
+                if config.activationQATEnabled && nopeDim >= 64 {
+                    kv = DeepseekV4Math.e4m3KVActivationRoundTrip(kv, ropeDim: ropeDim)
+                }
+                descriptors.append(prepareDecodeDescriptor(
+                    x: row,
+                    q: q,
+                    kv: kv,
+                    qResidual: projected.qResidual[index ..< index + 1],
+                    compressorKV: compressorProjected?.kv[index ..< index + 1],
+                    compressorGate: compressorProjected?.gate[index ..< index + 1],
+                    indexerCompressorKV: indexerCompressorProjected?.kv[index ..< index + 1],
+                    indexerCompressorGate: indexerCompressorProjected?.gate[index ..< index + 1],
+                    cosT: cosT,
+                    sinT: sinT,
+                    cache: rowCache,
+                    offset: offset))
+            }
+            return attendDecodeBatch(descriptors)
+        }
+
         let B = x.dim(0)
         let L = x.dim(1)
         let offset = cache?.offset ?? 0
@@ -393,8 +630,10 @@ class DeepseekV4Attention: Module {
         let qA = wqA(x)
         let qResidual = qNorm(qA)
         var q = wqB(qResidual)
-        if layerIdx == 0 {
-            if let quantized = wqA as? QuantizedLinear {
+        if layerIdx == 0 && DeepseekV4NumericTrace.enabled {
+            if let quantized = wqA as? QuantizedLinear,
+                !((quantized as? DeepseekV4QuantizedLinear)?.usesQ80Storage ?? false)
+            {
                 let activation = DeepseekV4ActivationQuant.e4m3RoundTripIfNeeded(
                     x, mode: quantized.mode)
                 let dequantized = MLX.dequantized(
@@ -463,6 +702,209 @@ class DeepseekV4Attention: Module {
             mask: mask,
             cache: cache,
             offset: offset)
+    }
+
+    private func projectUnrotatedBatch(
+        _ x: MLXArray
+    ) -> (q: MLXArray, kv: MLXArray, qResidual: MLXArray) {
+        let batch = x.dim(0)
+        let length = x.dim(1)
+        let qResidual = qNorm(wqA(x))
+        var q = wqB(qResidual).reshaped(batch, length, numHeads, headDim)
+        let qDType = q.dtype
+        let qFloat = q.asType(.float32)
+        q = (qFloat * rsqrt(
+            (qFloat * qFloat).mean(axis: -1, keepDims: true)
+                + config.rmsNormEps)).asType(qDType)
+        q = q.transposed(0, 2, 1, 3)
+
+        let kv = kvNorm(wkv(x))
+            .reshaped(batch, length, 1, headDim)
+            .transposed(0, 2, 1, 3)
+        return (q, kv, qResidual)
+    }
+
+    /// The MLX equivalent of a DwarfStar decode-session descriptor. Mutable
+    /// cache state stays owned by the request; only its ready attention view
+    /// is gathered into the current GPU execution epoch.
+    private struct DeepseekV4DecodeDescriptor {
+        let q: MLXArray
+        let fullKV: MLXArray
+        let cos: MLXArray
+        let sin: MLXArray
+    }
+
+    private func prepareDecodeDescriptor(
+        x: MLXArray,
+        q: MLXArray,
+        kv: MLXArray,
+        qResidual: MLXArray,
+        compressorKV: MLXArray?,
+        compressorGate: MLXArray?,
+        indexerCompressorKV: MLXArray?,
+        indexerCompressorGate: MLXArray?,
+        cosT: MLXArray,
+        sinT: MLXArray,
+        cache: DeepseekV4Cache,
+        offset: Int
+    ) -> DeepseekV4DecodeDescriptor {
+        precondition(x.dim(0) == 1 && x.dim(1) == 1)
+        var (fullKV, _) = cache.update(keys: kv, values: kv)
+
+        if compressRatio > 0, let comp = compressor {
+            let fallbackProjection = (compressorKV == nil || compressorGate == nil)
+                ? comp.project(x) : nil
+            let projectedKV = compressorKV ?? fallbackProjection!.kv
+            let projectedGate = compressorGate ?? fallbackProjection!.gate
+            var pooled = comp.updateProjected(
+                kv: projectedKV,
+                gate: projectedGate,
+                inputDType: x.dtype,
+                rope: rope,
+                v4Cache: cache,
+                startPos: offset)
+            let pooledCount = pooled.dim(1)
+            var topK: MLXArray? = nil
+            if compressRatio == 4, let idx = indexer {
+                if let indexerCompressorKV, let indexerCompressorGate {
+                    topK = idx.callAsFunctionProjected(
+                        x, qResidual: qResidual,
+                        compressorKV: indexerCompressorKV,
+                        compressorGate: indexerCompressorGate,
+                        rope: rope, positionRope: rope,
+                        v4Cache: cache, startPos: offset)
+                } else {
+                    topK = idx(
+                        x, qResidual: qResidual, rope: rope,
+                        positionRope: rope, v4Cache: cache, startPos: offset)
+                }
+            }
+            if pooledCount > 0 {
+                if let topK {
+                    let selectedCount = topK.dim(-1)
+                    let expanded = pooled.expandedDimensions(axes: [1, 2])
+                    let pooledBroad = broadcast(
+                        expanded, to: [1, 1, 1, pooledCount, headDim])
+                    let indexBroad = broadcast(
+                        topK.expandedDimensions(axes: [1, 4]),
+                        to: [1, 1, 1, selectedCount, headDim])
+                    pooled = takeAlong(pooledBroad, indexBroad, axis: 3)
+                        .reshaped(1, 1, selectedCount, headDim)
+                } else {
+                    pooled = pooled.expandedDimensions(axis: 1)
+                }
+                if pooled.dim(2) > 0 {
+                    fullKV = concatenated([fullKV, pooled], axis: 2)
+                }
+            }
+        }
+
+        return DeepseekV4DecodeDescriptor(
+            q: q, fullKV: fullKV, cos: cosT, sin: sinT)
+    }
+
+    private func attendDecodeBatch(
+        _ descriptors: [DeepseekV4DecodeDescriptor]
+    ) -> MLXArray {
+        precondition(!descriptors.isEmpty)
+        let maximumKeyCount = descriptors.map { $0.fullKV.dim(2) }.max() ?? 0
+        var keyRows: [MLXArray] = []
+        var maskRows: [MLXArray] = []
+        keyRows.reserveCapacity(descriptors.count)
+        maskRows.reserveCapacity(descriptors.count)
+
+        for descriptor in descriptors {
+            let keyCount = descriptor.fullKV.dim(2)
+            let padding = maximumKeyCount - keyCount
+            if padding > 0 {
+                let zeroPadding = MLXArray.zeros(
+                    [1, 1, padding, headDim], dtype: descriptor.fullKV.dtype)
+                keyRows.append(concatenated([zeroPadding, descriptor.fullKV], axis: 2))
+                maskRows.append(concatenated([
+                    MLXArray.zeros([1, 1, 1, padding], dtype: .bool),
+                    MLXArray.ones([1, 1, 1, keyCount], dtype: .bool),
+                ], axis: -1))
+            } else {
+                keyRows.append(descriptor.fullKV)
+                maskRows.append(MLXArray.ones(
+                    [1, 1, 1, keyCount], dtype: .bool))
+            }
+        }
+
+        let output = MLXFast.scaledDotProductAttention(
+            queries: concatenated(descriptors.map(\.q), axis: 0),
+            keys: concatenated(keyRows, axis: 0),
+            values: concatenated(keyRows, axis: 0),
+            scale: scale,
+            mask: .array(concatenated(maskRows, axis: 0)),
+            sinks: config.useAttnSink
+                ? attnSink.asType(descriptors[0].q.dtype) : nil)
+
+        // RoPE offsets remain session-specific. The inverse transform is
+        // lightweight; the expensive grouped wo_a/wo_b projection below is
+        // executed once for the complete batch.
+        let derotated = concatenated(descriptors.indices.map { index in
+            DeepseekV4Math.applyPartialRoPE(
+                output[index ..< index + 1],
+                cos: descriptors[index].cos.expandedDimensions(axes: [0, 1]),
+                sin: descriptors[index].sin.expandedDimensions(axes: [0, 1]),
+                ropeDim: ropeDim,
+                inverse: true)
+        }, axis: 0)
+        return projectDerotatedAttentionOutput(derotated)
+    }
+
+    private func projectDerotatedAttentionOutput(_ derotated: MLXArray) -> MLXArray {
+        let batch = derotated.dim(0)
+        let length = derotated.dim(2)
+        let groupFeatures = (numHeads * headDim) / oGroups
+        var grouped = derotated.transposed(0, 2, 1, 3)
+            .reshaped(batch, length, oGroups, groupFeatures)
+
+        if Self.quantizedGroupedWoA,
+            let quantized = woA as? DeepseekV4QuantizedLinear,
+            quantized.usesSymmetricQ8Storage || quantized.usesQ80Storage
+        {
+            let projectedA = quantized.symmetricQ8Grouped(
+                grouped, outputGroups: oGroups)
+                .reshaped(batch, length, oGroups * oLoraRank)
+            return woB(projectedA)
+        }
+
+        if Self.quantizedGroupedWoA,
+            let quantized = woA as? QuantizedLinear,
+            quantized.mode == .mxfp8,
+            quantized.groupSize == 32,
+            quantized.bits == 8,
+            quantized.biases == nil
+        {
+            if Self.quantizedGroupedWoAActivationQAT {
+                grouped = DeepseekV4ActivationQuant.e4m3RoundTripIfNeeded(
+                    grouped, mode: .mxfp8)
+            }
+            let packedWeight = quantized.weight.reshaped(
+                oGroups, oLoraRank, quantized.weight.dim(-1))
+            let groupedScales = quantized.scales.reshaped(
+                oGroups, oLoraRank, quantized.scales.dim(-1))
+            let projectedA = quantizedMM(
+                grouped.expandedDimensions(axis: -2),
+                packedWeight,
+                scales: groupedScales,
+                biases: nil,
+                transpose: true,
+                groupSize: 32,
+                bits: 8,
+                mode: .mxfp8
+            ).squeezed(axis: -2)
+                .reshaped(batch, length, oGroups * oLoraRank)
+            return woB(projectedA)
+        }
+
+        let projectedA = einsum(
+            "bsgd,grd->bsgr", grouped,
+            groupedOutputWeight(dtype: derotated.dtype))
+            .reshaped(batch, length, oGroups * oLoraRank)
+        return woB(projectedA)
     }
 
     private func attend(
@@ -634,6 +1076,38 @@ class DeepseekV4Attention: Module {
         }
         // output shape: (B, numHeads, L, headDim)
 
+        if Self.quantizedGroupedWoA,
+            let quantized = woA as? DeepseekV4QuantizedLinear,
+            quantized.usesSymmetricQ8Storage || quantized.usesQ80Storage
+        {
+            return projectAttentionOutputSymmetricQ8(
+                output, cos: cosT, sin: sinT, quantized: quantized)
+        }
+
+        if Self.quantizedGroupedWoA,
+            let quantized = woA as? QuantizedLinear,
+            quantized.mode == .mxfp8,
+            quantized.groupSize == 32,
+            quantized.bits == 8,
+            quantized.biases == nil
+        {
+            if Self.compileAttentionPostDecode,
+                L == 1,
+                Device.defaultDevice().deviceType == .gpu,
+                !DeepseekV4NumericTrace.enabled
+            {
+                return compiledQuantizedAttentionPostDecode([
+                    output, cosT, sinT, quantized.weight, quantized.scales,
+                ])[0]
+            }
+            return projectAttentionOutputQuantized(
+                output,
+                cos: cosT,
+                sin: sinT,
+                weight: quantized.weight,
+                scales: quantized.scales)
+        }
+
         // Keep dequantization and its evaluated cache outside the compiled
         // graph. Only the stateless inverse-RoPE and grouped projection tail
         // is compiled, so mutable KV cache state remains explicit above.
@@ -770,6 +1244,11 @@ class DeepseekV4DSparkMarkovHead: Module {
 
     func callAsFunction(_ tokenIds: MLXArray) -> (logits: MLXArray, embedding: MLXArray) {
         let embedding = markovW1(tokenIds)
+        if DeepseekV4RuntimeOptions.dsparkNativeHeadEnabled,
+           let logits = DeepseekV4Math.dsparkHeadFp32(embedding, linear: markovW2)
+        {
+            return (logits, embedding)
+        }
         return (markovW2(embedding), embedding)
     }
 }
@@ -920,7 +1399,15 @@ class DeepseekV4DSparkStage: Module {
         let reduced = (
             coefficients.asType(hidden.dtype).expandedDimensions(axis: -1) * hidden
         ).sum(axis: -2)
-        let baseLogits = DeepseekV4Math.lmHeadFp32(outputNorm(reduced), lmHead: lmHead)
+        let normalizedHead = outputNorm(reduced)
+        let baseLogits: MLXArray
+        if DeepseekV4RuntimeOptions.dsparkNativeHeadEnabled,
+           let native = DeepseekV4Math.dsparkHeadFp32(normalizedHead, linear: lmHead)
+        {
+            baseLogits = native
+        } else {
+            baseLogits = DeepseekV4Math.lmHeadFp32(normalizedHead, lmHead: lmHead)
+        }
         var outputIds = anchorTokenIds.reshaped(batch, 1).asType(.int32)
         var biasedLogits: [MLXArray] = []
         var markovEmbeddings: [MLXArray] = []
@@ -1092,144 +1579,6 @@ class DeepseekV4MoEGate: Module {
     }
 }
 
-// MARK: - MXFP8 shared expert decode
-
-private enum DeepseekV4SharedExpertKernels {
-    private static let inputDims = 4096
-    private static let hiddenDims = 2048
-    private static let groupSize = 32
-
-    private static var enabled: Bool {
-        let raw = ProcessInfo.processInfo.environment["VMLX_DSV4_FUSED_SHARED_MXFP8"] ?? "1"
-        return raw != "0" && raw.lowercased() != "false"
-    }
-
-    private static let gateUpSwiGLUKernel = MLXFast.metalKernel(
-        name: "deepseek_v4_native_mxfp8_shared_gate_up_swiglu",
-        inputNames: ["x", "gateW", "gateS", "upW", "upS"],
-        outputNames: ["activated"],
-        source: """
-            constexpr uint ROWS_PER_SIMD = 4u;
-            constexpr uint VALUES_PER_LANE = 8u;
-            constexpr uint BLOCK = 256u;
-
-            const uint lane = thread_index_in_simdgroup;
-            const uint simd = thread_position_in_grid.x / 32u;
-            const uint firstRow = simd * ROWS_PER_SIMD;
-            if (firstRow >= HIDDEN) return;
-
-            device const uchar *gateBytes =
-                reinterpret_cast<device const uchar *>(gateW);
-            device const uchar *upBytes =
-                reinterpret_cast<device const uchar *>(upW);
-            float gateSum[ROWS_PER_SIMD] = {0.0f};
-            float upSum[ROWS_PER_SIMD] = {0.0f};
-
-            for (uint block = 0u; block < INPUT; block += BLOCK) {
-                const uint valueBase = block + lane * VALUES_PER_LANE;
-                float xv[VALUES_PER_LANE];
-                for (uint i = 0u; i < VALUES_PER_LANE; ++i) {
-                    xv[i] = static_cast<float>(x[valueBase + i]);
-                }
-
-                const uint scaleColumn = block / GROUP_SIZE + lane / 4u;
-                for (uint row = 0u; row < ROWS_PER_SIMD; ++row) {
-                    const uint outputRow = firstRow + row;
-                    const uint weightBase = outputRow * INPUT + valueBase;
-                    const uint scaleIndex = outputRow * GROUPS + scaleColumn;
-                    const float gateScale = dsv4_shared_e8m0(gateS[scaleIndex]);
-                    const float upScale = dsv4_shared_e8m0(upS[scaleIndex]);
-                    float gateDot = 0.0f;
-                    float upDot = 0.0f;
-                    for (uint i = 0u; i < VALUES_PER_LANE; ++i) {
-                        gateDot += xv[i] * dsv4_shared_e4m3(gateBytes[weightBase + i]);
-                        upDot += xv[i] * dsv4_shared_e4m3(upBytes[weightBase + i]);
-                    }
-                    gateSum[row] += gateDot * gateScale;
-                    upSum[row] += upDot * upScale;
-                }
-            }
-
-            for (uint row = 0u; row < ROWS_PER_SIMD; ++row) {
-                const float gate = simd_sum(gateSum[row]);
-                const float up = simd_sum(upSum[row]);
-                if (lane == 0u) {
-                    const float limit = static_cast<float>(LIMIT);
-                    const float limitedGate = metal::min(gate, limit);
-                    const float limitedUp = metal::clamp(up, -limit, limit);
-                    activated[firstRow + row] = static_cast<outT>(
-                        (limitedGate / (1.0f + metal::exp(-limitedGate))) * limitedUp);
-                }
-            }
-        """,
-        header: """
-            static inline float dsv4_shared_e4m3(uchar value) {
-                const ushort magnitudeBits = ushort(value & 0x7fu) << 7u;
-                const half magnitude = as_type<half>(magnitudeBits) * half(256.0h);
-                return (value & 0x80u) != 0u ? -float(magnitude) : float(magnitude);
-            }
-
-            static inline float dsv4_shared_e8m0(uchar exponent) {
-                const uint bits = exponent == 0u
-                    ? 0x00400000u
-                    : (uint(exponent) << 23u);
-                return as_type<float>(bits);
-            }
-        """)
-
-    static func gateUpSwiGLU(
-        _ x: MLXArray,
-        gate: DeepseekV4QuantizedLinear,
-        up: DeepseekV4QuantizedLinear,
-        limit: Float
-    ) -> MLXArray? {
-        guard enabled,
-              x.size == inputDims,
-              x.dim(-1) == inputDims,
-              gate.shape == (hiddenDims, inputDims),
-              up.shape == (hiddenDims, inputDims),
-              gate.groupSize == groupSize,
-              up.groupSize == groupSize,
-              gate.bits == 8,
-              up.bits == 8,
-              gate.mode == .mxfp8,
-              up.mode == .mxfp8,
-              gate.weight.dtype == .uint32,
-              up.weight.dtype == .uint32,
-              gate.scales.dtype == .uint8,
-              up.scales.dtype == .uint8,
-              gate.bias == nil,
-              up.bias == nil,
-              gate.biases == nil,
-              up.biases == nil
-        else { return nil }
-
-        let activation = DeepseekV4ActivationQuant.e4m3RoundTripIfNeeded(
-            contiguous(x), mode: gate.mode)
-        var outputShape = x.shape
-        outputShape[outputShape.count - 1] = hiddenDims
-        return gateUpSwiGLUKernel(
-            [
-                contiguous(activation.flattened()),
-                contiguous(gate.weight), contiguous(gate.scales),
-                contiguous(up.weight), contiguous(up.scales),
-            ],
-            template: [
-                ("outT", x.dtype),
-                ("INPUT", inputDims),
-                ("HIDDEN", hiddenDims),
-                ("GROUP_SIZE", groupSize),
-                ("GROUPS", inputDims / groupSize),
-                ("LIMIT", Int(limit)),
-            ],
-            grid: (32 * ((hiddenDims + 3) / 4), 1, 1),
-            threadGroup: (64, 1, 1),
-            outputShapes: [outputShape],
-            outputDTypes: [x.dtype]
-        )[0]
-    }
-}
-
 // MARK: - MoE (SwitchGLU routed + shared expert)
 
 class DeepseekV4MoE: Module, UnaryLayer {
@@ -1245,6 +1594,13 @@ class DeepseekV4MoE: Module, UnaryLayer {
     var currentInputIds: MLXArray? = nil
     private static let compileMoEDecode =
         ProcessInfo.processInfo.environment["VMLX_DSV4_COMPILE_MOE"] == "1"
+    private static let stagedSelectorDecode = DeepseekV4RuntimeOptions.enabled(
+        "VMLX_DSV4_STAGED_SELECTOR", default: false)
+    private static let fusedHCQ8Tail = DeepseekV4RuntimeOptions.enabled(
+        "VMLX_DSV4_FUSED_HC_Q8_TAIL", default: false)
+    private static let fusedHCQ8TailLog: Void = {
+        fputs("[DSV4Path] fused-hc-q8-tail active\n", stderr)
+    }()
     private lazy var compiledDecode: @Sendable (MLXArray, MLXArray) -> MLXArray = {
         let body: (MLXArray, MLXArray) -> MLXArray = { [unowned self] x, ids in
             CompiledDecodeTrace.withActive {
@@ -1296,6 +1652,48 @@ class DeepseekV4MoE: Module, UnaryLayer {
         return forward(x, inputIds: currentInputIds)
     }
 
+    fileprivate func fusedHCTail(
+        residual: MLXArray,
+        hyperConnection: DeepseekV4HyperConnection,
+        normalization: RMSNorm
+    ) -> MLXArray? {
+        guard Self.fusedHCQ8Tail,
+              !gate.isHashLayer,
+              residual.size == 4 * config.hiddenSize,
+              residual.dim(-1) == config.hiddenSize,
+              config.hiddenSize == 4096,
+              config.moeIntermediateSize == 2048,
+              config.nRoutedExperts == 256,
+              config.numExpertsPerTok == 6,
+              let sharedGate = sharedExperts.gateProj as? DeepseekV4QuantizedLinear,
+              let sharedUp = sharedExperts.upProj as? DeepseekV4QuantizedLinear,
+              let sharedDown = sharedExperts.downProj as? DeepseekV4QuantizedLinear,
+              sharedGate.usesSymmetricQ8Storage,
+              sharedUp.usesSymmetricQ8Storage,
+              sharedDown.usesSymmetricQ8Storage
+        else { return nil }
+
+        _ = Self.fusedHCQ8TailLog
+        return switchMLP.deepseekV4FusedHCTailWithSharedQ8(
+            residual: contiguous(residual),
+            hcFunction: contiguous(hyperConnection.fn),
+            hcScale: contiguous(hyperConnection.scale),
+            hcBase: contiguous(hyperConnection.base),
+            normWeight: contiguous(normalization.weight),
+            routerWeight: contiguous(gate.weight.asType(.float32)),
+            routerBias: contiguous(gate.bias.asType(.float32)),
+            routeScale: contiguous(gate.scalingFactorArray.asType(.float32)),
+            sharedGateWeight: contiguous(sharedGate.weight),
+            sharedGateScales: contiguous(sharedGate.scales),
+            sharedUpWeight: contiguous(sharedUp.weight),
+            sharedUpScales: contiguous(sharedUp.scales),
+            sharedDownWeight: contiguous(sharedDown.weight),
+            sharedDownScales: contiguous(sharedDown.scales),
+            activationLimit: config.swigluLimit,
+            hcEps: hyperConnection.hcEps,
+            normEps: normalization.eps)
+    }
+
     fileprivate func forward(_ x: MLXArray, inputIds: MLXArray?) -> MLXArray {
         let profileStages =
             DeepseekV4PerformanceProfile.enabled && !CompiledDecodeTrace.isActive
@@ -1303,11 +1701,47 @@ class DeepseekV4MoE: Module, UnaryLayer {
         func finishStage(_ name: String, _ arrays: [MLXArray]) {
             guard profileStages else { return }
             MLX.eval(arrays)
+            Stream().synchronize()
             let now = CFAbsoluteTimeGetCurrent()
             FileHandle.standardError.write(Data(String(format:
                 "[DSV4MoEProfile] layer=%d stage=%@ ms=%.3f\n",
                 layerIdx, name, (now - stageStart) * 1_000).utf8))
             stageStart = now
+        }
+
+        if Self.stagedSelectorDecode && !gate.isHashLayer && x.size == config.hiddenSize {
+            let logits = x.asType(.float32).matmul(
+                gate.weight.asType(.float32).transposed())
+            let sharedGate = sharedExperts.gateProj as? DeepseekV4QuantizedLinear
+            let sharedUp = sharedExperts.upProj as? DeepseekV4QuantizedLinear
+            let sharedDown = sharedExperts.downProj as? DeepseekV4QuantizedLinear
+            if let sharedGate, let sharedUp, let sharedDown,
+               let output = switchMLP.deepseekV4FusedSelectingMoEWithSharedQ8(
+                   x,
+                   logits: logits,
+                   bias: gate.bias.asType(.float32),
+                   routeScale: gate.scalingFactorArray.asType(.float32),
+                   sharedGate: sharedGate,
+                   sharedUp: sharedUp,
+                   sharedDown: sharedDown)
+            {
+                finishStage("router_routed_and_shared", [output])
+                return output
+            }
+            if let routed = switchMLP.deepseekV4FusedSelectingMoE(
+                x,
+                logits: logits,
+                bias: gate.bias.asType(.float32),
+                routeScale: gate.scalingFactorArray.asType(.float32))
+            {
+                finishStage("router_and_routed", [routed])
+                let shared = sharedExperts(x)
+                finishStage("shared", [shared])
+                let output = DeepseekV4Math.addSharedExpertFP32(
+                    routed, shared: shared, outputDType: x.dtype)
+                finishStage("add", [output])
+                return output
+            }
         }
 
         let (indices, scores) = gate(x, inputIds: inputIds)
@@ -1343,13 +1777,6 @@ class DeepseekV4MLP: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        if let gate = gateProj as? DeepseekV4QuantizedLinear,
-           let up = upProj as? DeepseekV4QuantizedLinear,
-           let activated = DeepseekV4SharedExpertKernels.gateUpSwiGLU(
-               x, gate: gate, up: up, limit: swigluLimit)
-        {
-            return downProj(activated)
-        }
         let g = gateProj(x)
         let u = upProj(x)
         return downProj(DeepseekV4Math.dsv4SwiGLU(gate: g, up: u, limit: swigluLimit))
@@ -1507,6 +1934,7 @@ class DeepseekV4HyperConnection: Module {
             * blockOut.asType(.float32).expandedDimensions(axis: -2) + combResid
         return y.asType(dtype)
     }
+
 }
 
 // MARK: - HyperHead (top-of-model mHC reduce)
@@ -1646,6 +2074,7 @@ class DeepseekV4DecoderLayer: Module {
         func finishStage(_ name: String, _ arrays: [MLXArray]) {
             guard profileStages else { return }
             MLX.eval(arrays)
+            Stream().synchronize()
             let now = CFAbsoluteTimeGetCurrent()
             FileHandle.standardError.write(Data(String(format:
                 "[DSV4StageProfile] layer=%d shape=%@ stage=%@ ms=%.3f\n",
@@ -1690,6 +2119,17 @@ class DeepseekV4DecoderLayer: Module {
             DeepseekV4NumericTrace.tensor("layer.0.attention", attnOut)
         }
         finishStage("attention", [attnOut])
+        if h.dim(1) == 1 && !profileStages && !DeepseekV4NumericTrace.enabled {
+            let hA = attnHC.expand(
+                blockOut: attnOut, residual: residualA, post: postA, comb: combA)
+            if let output = mlp.fusedHCTail(
+                residual: hA,
+                hyperConnection: ffnHC,
+                normalization: postAttentionLayerNorm)
+            {
+                return output
+            }
+        }
         if Self.compileFFNDecode && h.dim(1) == 1
             && !profileStages && !DeepseekV4NumericTrace.enabled
         {
@@ -1774,7 +2214,10 @@ public class DeepseekV4ModelInner: Module {
 
         let firstCache = cache?.first
         let hFlat2 = h.reshaped(h.dim(0), h.dim(1), -1)  // for createAttentionMask
-        let mask = createAttentionMask(h: hFlat2, cache: firstCache)
+        let mask = createAttentionMask(
+            h: hFlat2,
+            cache: firstCache,
+            returnArray: inputs.dim(1) > 1 && (firstCache?.offset ?? 0) > 0)
 
         for (i, layer) in layers.enumerated() {
             h = layer(
@@ -1814,7 +2257,14 @@ public class DeepseekV4ModelInner: Module {
 
         let firstCache = cache?.first
         let hFlat2 = h.reshaped(h.dim(0), h.dim(1), -1)
-        let mask = createAttentionMask(h: hFlat2, cache: firstCache)
+        // A cached multi-token verifier block needs its absolute query offset
+        // encoded in the mask. The symbolic causal sentinel only describes a
+        // square sequence and can make batched verification differ from the
+        // equivalent autoregressive forwards when the key cache is longer.
+        let mask = createAttentionMask(
+            h: hFlat2,
+            cache: firstCache,
+            returnArray: inputs.dim(1) > 1 && (firstCache?.offset ?? 0) > 0)
         var capturedByLayer: [Int: MLXArray] = [:]
 
         for (i, layer) in layers.enumerated() {
@@ -1842,13 +2292,18 @@ public class DeepseekV4ModelInner: Module {
 
 // MARK: - Outer model
 
-public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel {
+public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAModel,
+    DeepseekV4SymmetricQ8Model
+{
+    public var usesDeepseekV4SymmetricQ8: Bool { config.afmSymmetricQ8 }
+    public var usesDeepseekV4Q80: Bool { config.afmQ80 }
     public var kvHeads: [Int]
     var config: DeepseekV4Configuration
     public var model: DeepseekV4ModelInner
     var mtp: [DeepseekV4DSparkStage]
     @ModuleInfo(key: "lm_head") var lmHead: Linear
     private var cachedLMHeadF32: MLXArray?
+    private var cachedLMHeadQ8: (weight: MLXArray, scales: MLXArray, biases: MLXArray?)?
     private let cachedLMHeadF32Lock = NSLock()
 
     private static let cacheLMHeadF32: Bool = {
@@ -1856,10 +2311,19 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         return raw != "0" && raw.lowercased() != "false"
     }()
 
+    private static let quantizeLMHeadQ8 = DeepseekV4RuntimeOptions.enabled(
+        "VMLX_DSV4_Q8_LM_HEAD", default: false)
+
     public init(_ config: DeepseekV4Configuration) {
         self.config = config
         if DeepseekV4PerformanceProfile.enabled {
             fputs("[DSV4StageProfile] enabled\n", stderr)
+        }
+        if DeepseekV4OuterProfile.enabled {
+            fputs("[DSV4OuterProfile] enabled\n", stderr)
+        }
+        if Self.quantizeLMHeadQ8 {
+            fputs("[DSV4] output head: runtime affine Q8 (group size 32)\n", stderr)
         }
         // Single latent KV head per layer — report kvHeads as [1]*L so
         // the cache allocator sizes per-layer caches correctly.
@@ -1942,7 +2406,27 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
 
     private func projectLogits(_ h: MLXArray) -> MLXArray {
         let logits: MLXArray
-        if Self.cacheLMHeadF32, !(lmHead is QuantizedLinear) {
+        if Self.quantizeLMHeadQ8, !(lmHead is QuantizedLinear) {
+            cachedLMHeadF32Lock.lock()
+            if cachedLMHeadQ8 == nil {
+                let quantized = MLX.quantized(
+                    lmHead.weight, groupSize: 32, bits: 8, mode: .affine)
+                var arrays = [quantized.wq, quantized.scales]
+                if let biases = quantized.biases { arrays.append(biases) }
+                MLX.eval(arrays)
+                cachedLMHeadQ8 = (quantized.wq, quantized.scales, quantized.biases)
+            }
+            let cached = cachedLMHeadQ8!
+            cachedLMHeadF32Lock.unlock()
+            var output = MLX.quantizedMM(
+                h, cached.weight,
+                scales: cached.scales, biases: cached.biases,
+                transpose: true, groupSize: 32, bits: 8, mode: .affine)
+            if let bias = lmHead.bias {
+                output = output + bias.asType(output.dtype)
+            }
+            logits = output.asType(.float32)
+        } else if Self.cacheLMHeadF32, !(lmHead is QuantizedLinear) {
             cachedLMHeadF32Lock.lock()
             if cachedLMHeadF32 == nil {
                 let weight = lmHead.weight.asType(.float32)
@@ -1964,7 +2448,13 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
-        projectLogits(model(inputs, cache: cache))
+        if DeepseekV4OuterProfile.enabled {
+            return DeepseekV4OuterProfile.shared.measure(
+                inputs: inputs,
+                transformer: { self.model(inputs, cache: cache) },
+                head: { self.projectLogits($0) })
+        }
+        return projectLogits(model(inputs, cache: cache))
     }
 
     /// Authoritative target forward used by DSpARK verification. The logits
@@ -2042,7 +2532,16 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
     ///   head.weight                   → lm_head.weight
     ///   ffn.experts.{E}.{w1|w2|w3}.*  → mlp.switch_mlp.{gate|down|up}_proj.* (stacked)
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        if config.afmNativeCheckpoint {
+            return weights
+        }
+
         var out: [String: MLXArray] = [:]
+        let officialQuantizedBases = Set(weights.keys.compactMap { key -> String? in
+            guard key.hasSuffix(".scale") else { return nil }
+            let base = String(key.dropLast(".scale".count))
+            return weights["\(base).weight"] == nil ? nil : base
+        })
         // First pass: direct rename. `mtp.*` is a complete inference drafter
         // in 0731 checkpoints, not a disposable training head.
         // Compressor + Indexer weights are KEPT — they're wired into
@@ -2055,7 +2554,30 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         // structural matching — avoids over-broad string replace bugs
         // (e.g. ".w1." colliding outside MLP contexts).
         let projForW = ["w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"]
-        for (rawKey, value) in weights {
+        for (sourceKey, sourceValue) in weights {
+            var rawKey = sourceKey
+            var value = sourceValue
+
+            // The official 0731 checkpoint is already packed in the same
+            // MXFP4/MXFP8 bit layout used by MLX. Reinterpret the bytes rather
+            // than dequantizing and requantizing them, and normalize DeepSeek's
+            // singular scale key to MLX's plural convention. `view` adjusts
+            // the final dimension as bytes are grouped into UInt32 words.
+            if sourceKey.hasSuffix(".scale") {
+                let base = String(sourceKey.dropLast(".scale".count))
+                if officialQuantizedBases.contains(base) {
+                    rawKey = "\(base).scales"
+                    value = normalizeOfficialBlockScale(
+                        sourceValue,
+                        weight: weights["\(base).weight"]!)
+                }
+            } else if sourceKey.hasSuffix(".weight") {
+                let base = String(sourceKey.dropLast(".weight".count))
+                if officialQuantizedBases.contains(base) {
+                    value = sourceValue.view(dtype: .uint32)
+                }
+            }
+
             if rawKey.hasPrefix("mtp.") {
                 let afterMTP = rawKey.dropFirst("mtp.".count)
                 guard let stageDot = afterMTP.firstIndex(of: "."),
@@ -2340,6 +2862,34 @@ public class DeepseekV4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAMo
         return out
     }
 
+    /// Convert the official FP8 block-scale grid to MLX's per-row, per-32-value
+    /// scale layout. Official FP4 expert tensors already use MLX's scale shape.
+    public func normalizeOfficialBlockScale(
+        _ scale: MLXArray,
+        weight: MLXArray
+    ) -> MLXArray {
+        var result = scale.view(dtype: .uint8)
+        guard weight.dtype == .uint8, weight.ndim >= 2, result.ndim == 2 else {
+            return result
+        }
+
+        let expectedRows = weight.dim(-2)
+        let expectedColumns = weight.dim(-1) / 32
+        guard expectedRows % result.dim(0) == 0,
+            expectedColumns % result.dim(1) == 0
+        else { return result }
+
+        let rowRepeat = expectedRows / result.dim(0)
+        let columnRepeat = expectedColumns / result.dim(1)
+        if rowRepeat > 1 {
+            result = repeated(result, count: rowRepeat, axis: 0)
+        }
+        if columnRepeat > 1 {
+            result = repeated(result, count: columnRepeat, axis: 1)
+        }
+        return result
+    }
+
     public var loraLayers: [Module] {
         model.layers
     }
@@ -2375,6 +2925,13 @@ public final class DeepseekV4DSparkGenerator {
         argMax(logits[0, -1, 0...], axis: -1).item(Int.self)
     }
 
+    private func materializeVerifierState(
+        captured: MLXArray,
+        cache: [KVCache]
+    ) {
+        MLX.eval([captured] + cache.flatMap { $0.innerState() })
+    }
+
     public func generate(
         promptIds: [Int],
         maxTokens: Int,
@@ -2390,6 +2947,8 @@ public final class DeepseekV4DSparkGenerator {
         else { return [] }
 
         var pending = argmaxLast(prefill.logits)
+        materializeVerifierState(
+            captured: prefill.captured, cache: verifierCache)
         guard model.prefillDSpark(
             anchorTokenIds: token(pending),
             capturedHidden: prefill.captured,
@@ -2418,6 +2977,8 @@ public final class DeepseekV4DSparkGenerator {
             token(pending), cache: verifierCache)
         else { return output }
         pending = argmaxLast(warmup.logits)
+        materializeVerifierState(
+            captured: warmup.captured, cache: verifierCache)
         var contextForDrafter = warmup.captured
         if !emit(pending) { return output }
 
@@ -2443,6 +3004,8 @@ public final class DeepseekV4DSparkGenerator {
             let targetArray = argMax(
                 verified.logits[0, 0..., 0...], axis: -1).asType(.int32)
             MLX.eval(draftArray, targetArray)
+            materializeVerifierState(
+                captured: verified.captured, cache: verifierCache)
             let drafts = draftArray.reshaped([count]).asArray(Int32.self).map(Int.init)
             let targets = targetArray.reshaped([count + 1]).asArray(Int32.self).map(Int.init)
 
@@ -2454,28 +3017,36 @@ public final class DeepseekV4DSparkGenerator {
             var committedCapture = verified.captured[
                 0..., 0..<(accepted + 1), 0...]
             if rejected > 0 {
-                // The compressed pool and local KV must be restored to the
-                // same logical point. Restoring only the pre-verify pool while
-                // retaining accepted local rows creates a hybrid history and
-                // makes the next target token diverge from greedy decoding.
-                // Rewind the complete verifier block, then replay only the
-                // committed prefix. Rejects pay one short target forward;
-                // fully accepted blocks remain single-forward.
-                for (index, cache) in verifierCache.enumerated() {
-                    if let deepseekCache = cache as? DeepseekV4Cache,
-                       let snapshot = snapshots[index]
-                    {
-                        deepseekCache.rollbackSpeculative(
-                            rejected: count + 1, to: snapshot)
-                    } else {
-                        _ = cache.trim(count + 1)
+                if snapshots.contains(where: { $0 != nil }) {
+                    // Compressed pools cannot retain only part of a verifier
+                    // append. Restore the complete pre-verify snapshot, then
+                    // replay the target-authoritative committed prefix.
+                    for (index, cache) in verifierCache.enumerated() {
+                        if let deepseekCache = cache as? DeepseekV4Cache,
+                           let snapshot = snapshots[index]
+                        {
+                            deepseekCache.rollbackSpeculative(
+                                rejected: count + 1, to: snapshot)
+                        } else {
+                            _ = cache.trim(count + 1)
+                        }
+                    }
+                    let replayIds = [pending] + Array(drafts.prefix(accepted))
+                    guard let replay = model.forwardDSparkVerifier(
+                        tokens(replayIds), cache: verifierCache)
+                    else { break }
+                    materializeVerifierState(
+                        captured: replay.captured, cache: verifierCache)
+                    committedCapture = replay.captured
+                } else {
+                    // A plain rotating cache already contains the pending row
+                    // and accepted draft rows. Preserve them and remove only
+                    // the unaccepted suffix, matching standard speculative KV
+                    // rollback and avoiding a lossy rewind/replay cycle.
+                    for cache in verifierCache {
+                        _ = cache.trim(rejected)
                     }
                 }
-                let replayIds = [pending] + Array(drafts.prefix(accepted))
-                guard let replay = model.forwardDSparkVerifier(
-                    tokens(replayIds), cache: verifierCache)
-                else { break }
-                committedCapture = replay.captured
             }
 
             rounds += 1
