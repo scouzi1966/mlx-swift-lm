@@ -33,6 +33,22 @@ func gemma4VLRopeOffsets(
     return (scalar, offsets)
 }
 
+/// Synchronize a KV-shared layer with the reference layer that produced its
+/// keys and values. Shared layers skip `cache.update`, so both the scalar and
+/// per-sequence offsets must be copied for unequal-length batches.
+func gemma4VLSyncSharedCache(
+    _ cache: KVCache?,
+    scalarOffset: Int,
+    offsets: MLXArray?,
+    allOffsetsEqual: Bool?
+) {
+    guard let baseCache = cache as? BaseKVCache else { return }
+    baseCache.offset = scalarOffset
+    if let offsets {
+        baseCache.syncPerSeqOffsets(offsets, allEqual: allOffsetsEqual)
+    }
+}
+
 // ============================================================================
 // MARK: - Text Configuration (duplicated from Gemma4Text.swift)
 // ============================================================================
@@ -819,8 +835,9 @@ class Gemma4VLTextModelInner: Module {
         let slidingMask = createAttentionMask(
             h: h, cache: slidingCacheIdx.flatMap { cache[$0] }, windowSize: windowSize)
 
-        // KV sharing store: layer_idx -> (keys, values, offset)
-        var sharedKVStore: [Int: ((MLXArray, MLXArray), Int)] = [:]
+        // KV sharing store: layer_idx ->
+        // (keys, values, scalarOffset, perSequenceOffsets, allOffsetsEqual)
+        var sharedKVStore: [Int: ((MLXArray, MLXArray), Int, MLXArray?, Bool?)] = [:]
 
         for (i, (layer, c)) in zip(layers, cache).enumerated() {
             let isGlobal = layer.layerType == "full_attention"
@@ -838,22 +855,25 @@ class Gemma4VLTextModelInner: Module {
             var layerSharedKV: (MLXArray, MLXArray)?
             let attn = layer.selfAttn
             if attn.isKvSharedLayer, let refIdx = attn.kvSharedLayerIndex,
-                let (kv, refOffset) = sharedKVStore[refIdx]
+                let (kv, refOffset, refOffsetArray, refAllEqual) = sharedKVStore[refIdx]
             {
                 layerSharedKV = kv
-                // Sync offset so RoPE positions match the shared KV
-                if let baseCache = c as? BaseKVCache {
-                    baseCache.offset = refOffset
-                }
+                gemma4VLSyncSharedCache(
+                    c,
+                    scalarOffset: refOffset,
+                    offsets: refOffsetArray,
+                    allOffsetsEqual: refAllEqual)
             }
 
             let preOffset = c?.offset ?? 0
+            let preOffsetArray = c?.offsetArray
+            let preAllEqual = (c as? BaseKVCache)?.allOffsetsEqual
 
             h = layer(h, mask: mask, cache: c, perLayerInput: plInput, sharedKV: layerSharedKV)
 
             // Store KV for sharing if needed
             if attn.storeFullLengthKV, let kv = attn.lastKV {
-                sharedKVStore[i] = (kv, preOffset)
+                sharedKVStore[i] = (kv, preOffset, preOffsetArray, preAllEqual)
             }
         }
 
