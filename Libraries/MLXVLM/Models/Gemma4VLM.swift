@@ -20,6 +20,19 @@ import MLXLMCommon
 import MLXNN
 import Tokenizers
 
+func gemma4VLRopeOffsets(
+    cache: KVCache?, batchSize: Int
+) -> (scalar: Int, batched: MLXArray?) {
+    let scalar = cache?.offset ?? 0
+    guard let offsets = cache?.offsetArray, offsets.dim(0) == batchSize else {
+        return (scalar, nil)
+    }
+    if (cache as? BaseKVCache)?.allOffsetsEqual == true {
+        return (scalar, nil)
+    }
+    return (scalar, offsets)
+}
+
 // ============================================================================
 // MARK: - Text Configuration (duplicated from Gemma4Text.swift)
 // ============================================================================
@@ -469,8 +482,11 @@ class Gemma4VLAttention: Module {
         let B = shape[0]
         let L = shape[1]
 
-        // Read offset BEFORE cache update -- keys and queries must use the same offset
-        let offset = cache?.offset ?? 0
+        // Read offsets before cache update so keys and queries use the same
+        // positions. Batched caches can contain unequal per-sequence offsets.
+        let ropeOffsets = gemma4VLRopeOffsets(cache: cache, batchSize: B)
+        let scalarOffset = ropeOffsets.scalar
+        let batchedOffset = ropeOffsets.batched
 
         var queries = qProj(x).reshaped(B, L, nHeads, headDim)
         queries = qNorm(queries)
@@ -497,12 +513,20 @@ class Gemma4VLAttention: Module {
             values = values.transposed(0, 2, 1, 3)
 
             keys = keys.transposed(0, 2, 1, 3)
-            keys = rope(keys, offset: offset)
+            if let batchedOffset {
+                keys = rope(keys, offset: batchedOffset)
+            } else {
+                keys = rope(keys, offset: scalarOffset)
+            }
 
         }
 
         queries = queries.transposed(0, 2, 1, 3)
-        queries = rope(queries, offset: offset)
+        if let batchedOffset {
+            queries = rope(queries, offset: batchedOffset)
+        } else {
+            queries = rope(queries, offset: scalarOffset)
+        }
 
         let output: MLXArray
         if isKvSharedLayer {
