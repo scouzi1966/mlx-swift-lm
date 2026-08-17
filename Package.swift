@@ -13,7 +13,7 @@ if let localMLXSwiftPath = ProcessInfo.processInfo.environment["AFMKIT_MLX_SWIFT
 } else {
     mlxSwiftDependency = .package(
         url: "https://github.com/scouzi1966/mlx-swift-afm",
-        revision: "6000b7b26b70be2713c74e9ec2adeb89be07b9e5"
+        exact: "0.31.6-afm.1"
     )
 }
 
