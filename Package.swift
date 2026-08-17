@@ -2,6 +2,20 @@
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
+import Foundation
+
+let mlxSwiftDependency: Package.Dependency
+let mlxSwiftPackageIdentity = "mlx-swift-afm"
+
+if let localMLXSwiftPath = ProcessInfo.processInfo.environment["AFMKIT_MLX_SWIFT_PATH"],
+   !localMLXSwiftPath.isEmpty {
+    mlxSwiftDependency = .package(path: localMLXSwiftPath)
+} else {
+    mlxSwiftDependency = .package(
+        url: "https://github.com/scouzi1966/mlx-swift-afm",
+        revision: "6000b7b26b70be2713c74e9ec2adeb89be07b9e5"
+    )
+}
 
 let package = Package(
     name: "mlx-swift-lm",
@@ -26,7 +40,7 @@ let package = Package(
             targets: ["MLXEmbedders"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift", exact: "0.31.6"),
+        mlxSwiftDependency,
         .package(
             url: "https://github.com/huggingface/swift-transformers",
             from: "1.3.0"
@@ -37,18 +51,15 @@ let package = Package(
             name: "MLXLLM",
             dependencies: [
                 "MLXLMCommon",
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXOptimizers", package: "mlx-swift"),
+                .product(name: "MLX", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXNN", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXOptimizers", package: mlxSwiftPackageIdentity),
                 .product(name: "Transformers", package: "swift-transformers"),
-                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFast", package: mlxSwiftPackageIdentity),
             ],
             path: "Libraries/MLXLLM",
             exclude: [
-                "README.md",
-                "LLMModelFactory.swift.original",
-                "Models/SSM.swift.original",
-                "Models/DeepseekV3.swift.original"
+                "README.md"
             ],
             swiftSettings: [
                 .enableExperimentalFeature("StrictConcurrency")
@@ -58,17 +69,15 @@ let package = Package(
             name: "MLXVLM",
             dependencies: [
                 "MLXLMCommon",
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXOptimizers", package: "mlx-swift"),
+                .product(name: "MLX", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXNN", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXOptimizers", package: mlxSwiftPackageIdentity),
                 .product(name: "Transformers", package: "swift-transformers"),
-                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFast", package: mlxSwiftPackageIdentity),
             ],
             path: "Libraries/MLXVLM",
             exclude: [
-                "README.md",
-                "VLMModelFactory.swift.original",
-                "Models/Qwen3VL.swift.original"
+                "README.md"
             ],
             swiftSettings: [
                 .enableExperimentalFeature("StrictConcurrency")
@@ -77,22 +86,15 @@ let package = Package(
         .target(
             name: "MLXLMCommon",
             dependencies: [
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXOptimizers", package: "mlx-swift"),
+                .product(name: "MLX", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXNN", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXOptimizers", package: mlxSwiftPackageIdentity),
                 .product(name: "Transformers", package: "swift-transformers"),
-                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFast", package: mlxSwiftPackageIdentity),
             ],
             path: "Libraries/MLXLMCommon",
             exclude: [
-                "README.md",
-                "Tokenizer.swift.original",
-                "Load.swift.original",
-                "KVCache.swift.original",
-                "Chat.swift.original",
-                "SwitchLayers.swift.original",
-                "Tool/ToolCallFormat.swift.original",
-                "Evaluate.swift.original"
+                "README.md"
             ],
             swiftSettings: [
                 .enableExperimentalFeature("StrictConcurrency")
@@ -101,8 +103,8 @@ let package = Package(
         .target(
             name: "MLXEmbedders",
             dependencies: [
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLX", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXNN", package: mlxSwiftPackageIdentity),
                 .product(name: "Transformers", package: "swift-transformers"),
                 .target(name: "MLXLMCommon"),
             ],
@@ -114,11 +116,11 @@ let package = Package(
         .testTarget(
             name: "MLXLMTests",
             dependencies: [
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXOptimizers", package: "mlx-swift"),
+                .product(name: "MLX", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXNN", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXOptimizers", package: mlxSwiftPackageIdentity),
                 .product(name: "Transformers", package: "swift-transformers"),
-                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFast", package: mlxSwiftPackageIdentity),
                 "MLXLMCommon",
                 "MLXLLM",
                 "MLXVLM",
@@ -135,11 +137,11 @@ let package = Package(
         .testTarget(
             name: "MLXLMIntegrationTests",
             dependencies: [
-                .product(name: "MLX", package: "mlx-swift"),
-                .product(name: "MLXNN", package: "mlx-swift"),
-                .product(name: "MLXOptimizers", package: "mlx-swift"),
+                .product(name: "MLX", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXNN", package: mlxSwiftPackageIdentity),
+                .product(name: "MLXOptimizers", package: mlxSwiftPackageIdentity),
                 .product(name: "Transformers", package: "swift-transformers"),
-                .product(name: "MLXFast", package: "mlx-swift"),
+                .product(name: "MLXFast", package: mlxSwiftPackageIdentity),
                 "MLXLMCommon",
                 "MLXLLM",
                 "MLXVLM",
